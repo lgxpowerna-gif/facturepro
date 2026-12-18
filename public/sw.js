@@ -1,11 +1,11 @@
 /* FacturePro service worker.
-   CACHE VERSION: facturepro-shell-v1
+   CACHE VERSION: facturepro-shell-v2
    Keep this name identical to SW_CACHE_NAME in lib/offline.ts.
    Bump the suffix on both sides when a release must drop cached files.
    The script is registered with updateViaCache: "none" and served Cache-Control: no-cache,
    so a new deploy replaces the worker instead of leaving users on an old shell.
    Never cache /api/* (Stripe checkout, subscription check, webhook) or this file. */
-const CACHE = "facturepro-shell-v1";
+const CACHE = "facturepro-shell-v2";
 
 const SHELL = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon.svg"];
 

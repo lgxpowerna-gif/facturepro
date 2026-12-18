@@ -288,7 +288,7 @@ await test("offline entitlement ignores fp_plan and requires a confirmed Pro gra
 });
 
 await test("service worker cache rules skip API, the worker, and Next RSC payloads", () => {
-  assert.equal(offline.SW_CACHE_NAME, "facturepro-shell-v1");
+  assert.equal(offline.SW_CACHE_NAME, "facturepro-shell-v2");
   assert.equal(offline.isCacheableRequest("GET", "/"), true);
   assert.equal(offline.isCacheableRequest("GET", "/_next/static/chunks/app.js"), true);
   assert.equal(offline.isCacheableRequest("GET", "/api/webhook"), false);
@@ -451,6 +451,125 @@ await test("stored offline JSON drops junk and round-trips the queue", () => {
   offline.enqueueOp(source, saved.store.outbox[0]);
   assert.equal(source.outbox.length, 0);
 });
+
+const invoice = await load("lib/invoice.ts");
+console.log("invoice");
+await test("cleanText strips null, $null, undefined and NaN", () => {
+  assert.equal(invoice.cleanText("$null"), "");
+  assert.equal(invoice.cleanText(" null "), "");
+  assert.equal(invoice.cleanText("undefined"), "");
+  assert.equal(invoice.cleanText("NaN"), "");
+  assert.equal(invoice.cleanText(null), "");
+  assert.equal(invoice.cleanText(undefined), "");
+  assert.equal(invoice.cleanText("Studio Boréal"), "Studio Boréal");
+});
+await test("money never prints NaN and sample Québec invoice totals 4 392,05 $", () => {
+  assert.equal(invoice.formatMoney(NaN, "CAD", "fr").includes("NaN"), false);
+  assert.equal(invoice.formatMoney(undefined, "CAD", "fr"), "0,00 $");
+  assert.equal(invoice.formatMoney("$null", "CAD", "fr"), "0,00 $");
+  const sample = invoice.sampleInvoice("fr", new Date(2026, 11, 18));
+  const priced = invoice.priceLines(sample.items, 0, sample.taxPreset, "fr", 0);
+  assert.equal(priced.subtotal, 3820);
+  assert.deepEqual(priced.tax.lines.map((l) => l.amount), [191, 381.05]);
+  assert.equal(priced.total, 4392.05);
+  assert.equal(invoice.formatMoney(priced.total, "CAD", "fr"), "4 392,05 $");
+  assert.equal(invoice.formatLongDate("2026-12-18", "fr"), "18 décembre 2026");
+  assert.equal(invoice.formatLongDate("null", "fr"), "");
+  assert.equal(invoice.formatLongDate("not-a-date", "fr"), "");
+});
+await test("line cents add up, discount and tax are clamped", () => {
+  const priced = invoice.priceLines(
+    [{ description: "A", quantity: 0.1, unitPrice: 0.1 }, { description: "B", quantity: 0.1, unitPrice: 0.1 }, { description: "C", quantity: 0.1, unitPrice: 0.1 }],
+    150,
+    "gst-qst-qc",
+    "fr",
+    -5
+  );
+  assert.equal(priced.subtotal, 0.03);
+  assert.equal(priced.discountPct, 100);
+  assert.equal(priced.total, 0);
+  const junk = invoice.priceLines([{ description: "$null", quantity: "nope", unitPrice: NaN }], 0, "none", "fr", 0);
+  assert.equal(junk.lines[0].description, "");
+  assert.equal(junk.total, 0);
+});
+await test("validation, status and overdue", () => {
+  const bad = invoice.invoiceIssues({ clientName: "  ", clientEmail: "nope", companyEmail: "", lines: [{ description: "", quantity: 1, unitPrice: 0, amount: 0 }], date: "2026-12-01", dueDate: "2026-11-01" });
+  assert.deepEqual(bad, ["client", "lines", "clientEmail", "dueBefore"]);
+  assert.deepEqual(invoice.blockingIssues(bad), ["client", "lines", "clientEmail"]);
+  assert.equal(invoice.displayStatus("sent", "2026-12-01", "2026-12-18"), "overdue");
+  assert.equal(invoice.displayStatus("paid", "2026-12-01", "2026-12-18"), "paid");
+  assert.equal(invoice.displayStatus("draft", "2026-12-01", "2026-12-18"), "draft");
+  assert.equal(invoice.displayStatus(undefined, "", "2026-12-18"), "sent");
+});
+await test("CSV uses a semicolon in French and escapes quotes", () => {
+  const sample = invoice.sampleInvoice("fr", new Date(2026, 11, 18));
+  const csv = invoice.invoicesToCsv([{
+    number: "FAC-2026-1842",
+    clientName: 'Café "Érables"',
+    clientEmail: sample.client.email,
+    date: sample.date,
+    dueDate: sample.dueDate,
+    notes: "Merci",
+    status: "sent",
+    currency: "CAD",
+    items: sample.items,
+    discountPct: 0,
+    taxPreset: "gst-qst-qc",
+    customTaxRate: 0,
+  }], "fr");
+  assert.ok(csv.startsWith("\uFEFFDate;Numéro;"));
+  assert.ok(csv.includes('"Café ""Érables"""'));
+  assert.ok(csv.includes("4392,05"));
+  assert.ok(csv.includes("191,00"));
+  assert.ok(csv.includes("381,05"));
+  assert.ok(!csv.includes("NaN") && !csv.includes("$null"));
+});
+
+fs.mkdirSync(path.join(root, "node_modules/.cache"), { recursive: true });
+const bundled = fs.mkdtempSync(path.join(root, "node_modules/.cache/fp-test-"));
+for (const rel of ["lib/tax.ts", "lib/invoice.ts", "lib/pdf.ts"]) {
+  const src = fs.readFileSync(path.join(root, rel), "utf8");
+  const out = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
+    .replace(/from "\.\/([\w-]+)"/g, 'from "./$1.mjs"');
+  fs.writeFileSync(path.join(bundled, path.basename(rel).replace(/\.ts$/, ".mjs")), out);
+}
+const pdf = await import(pathToFileURL(path.join(bundled, "pdf.mjs")).href);
+console.log("pdf");
+await test("PDF is a real file with the sample, taxes and a second page when the invoice is long", () => {
+  const sample = invoice.sampleInvoice("fr", new Date(2026, 11, 18));
+  const doc = pdf.buildInvoicePdf({
+    lang: "fr",
+    currency: "CAD",
+    plan: "free",
+    logo: null,
+    company: sample.company,
+    client: sample.client,
+    number: sample.number,
+    date: sample.date,
+    dueDate: sample.dueDate,
+    notes: sample.notes,
+    status: "sent",
+    items: sample.items,
+    discountPct: 0,
+    taxPreset: sample.taxPreset,
+    customTaxRate: 0,
+  });
+  const raw = Buffer.from(doc.output("arraybuffer")).toString("latin1");
+  assert.ok(raw.startsWith("%PDF"));
+  assert.ok(raw.includes("FAC-2026-1842"));
+  assert.ok(raw.includes("Studio"));
+  assert.ok(raw.includes("TPS") || raw.includes("Interac") || raw.includes("paiement@studioboreal.example"));
+  assert.equal(doc.getNumberOfPages(), 1);
+  const longItems = Array.from({ length: 48 }, (_, i) => ({ description: "Journée de conseil " + (i + 1), quantity: 1, unitPrice: 120 }));
+  const longDoc = pdf.buildInvoicePdf({
+    lang: "fr", currency: "CAD", plan: "pro", logo: null,
+    company: sample.company, client: sample.client,
+    number: sample.number, date: sample.date, dueDate: sample.dueDate, notes: sample.notes,
+    status: "draft", items: longItems, discountPct: 0, taxPreset: sample.taxPreset, customTaxRate: 0,
+  });
+  assert.ok(longDoc.getNumberOfPages() >= 2);
+});
+fs.rmSync(bundled, { recursive: true, force: true });
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(process.exitCode ? "FAILED" : `\n${passed} tests passed`);

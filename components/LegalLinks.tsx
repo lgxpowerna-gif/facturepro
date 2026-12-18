@@ -16,10 +16,10 @@ export function LegalFooterLinks({ lang, className = "mt-6" }: { lang: string; c
   const t = T[k];
   return (
     <nav className={`${className} flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs`}>
-      <a href={l.pricing} className="text-blue-600 hover:underline">{t.pricing}</a>
-      <a href={l.privacy} className="text-blue-600 hover:underline">{t.privacy}</a>
-      <a href={l.terms} className="text-blue-600 hover:underline">{t.terms}</a>
-      <a href={l.contact} className="text-blue-600 hover:underline">{t.contact}</a>
+      <a href={l.pricing} className="text-pine hover:underline">{t.pricing}</a>
+      <a href={l.privacy} className="text-pine hover:underline">{t.privacy}</a>
+      <a href={l.terms} className="text-pine hover:underline">{t.terms}</a>
+      <a href={l.contact} className="text-pine hover:underline">{t.contact}</a>
     </nav>
   );
 }
@@ -28,7 +28,7 @@ export function LegalFooterLinks({ lang, className = "mt-6" }: { lang: string; c
 export function CheckoutConsent({ lang, className = "", dark = false }: { lang: string; className?: string; dark?: boolean }) {
   const k = legalLang(lang);
   const l = LEGAL_LINKS[k];
-  const a = dark ? "underline text-white" : "underline text-blue-600";
+  const a = dark ? "underline text-white" : "underline text-pine";
   return (
     <p className={`text-[11px] leading-snug ${dark ? "text-blue-100" : "text-slate-500"} ${className}`}>
       {k === "fr" ? (

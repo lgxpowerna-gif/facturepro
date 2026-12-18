@@ -1,13 +1,28 @@
 import type { Metadata, Viewport } from "next";
+import { Source_Sans_3, Source_Serif_4 } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
+
+const sans = Source_Sans_3({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-sans",
+  display: "swap",
+});
+
+const serif = Source_Serif_4({
+  subsets: ["latin"],
+  weight: ["500", "600", "700"],
+  variable: "--font-serif",
+  display: "swap",
+});
 
 const siteUrl = "https://facturepro.faitle.net";
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#2563eb",
+  themeColor: "#142033",
 };
 
 export const metadata: Metadata = {
@@ -77,11 +92,11 @@ const jsonLd = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="fr-CA">
+    <html lang="fr-CA" className={`${sans.variable} ${serif.variable}`}>
       <head>
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
       </head>
-      <body>
+      <body className="font-sans">
         {children}
         <Script src="/_vercel/insights/script.js" strategy="afterInteractive" />
       </body>

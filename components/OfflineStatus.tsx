@@ -22,15 +22,14 @@ export function ConnectionStatus({
   conflictText: string;
 }) {
   const quiet = online && pending === 0 && !note;
+  if (quiet) return null;
   return (
     <div
       data-testid="offline-status"
       role="status"
       aria-live="polite"
       className={
-        quiet
-          ? "bg-white border-b border-slate-200 text-slate-600 text-sm px-4 py-1.5"
-          : online
+        online
             ? "bg-emerald-50 border-b border-emerald-200 text-emerald-950 text-sm px-4 py-2"
             : "bg-amber-50 border-b border-amber-200 text-amber-950 text-sm px-4 py-2"
       }
