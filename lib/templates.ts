@@ -13,8 +13,8 @@ const TEMPLATES = [
   },
   {
     id: "trades",
-    label: { en: "Trades", fr: "Métiers", es: "Oficios" },
-    desc: { en: "Labour + materials", fr: "Main-d'œuvre + matériaux", es: "Mano de obra + materiales" },
+    label: { en: "Field work", fr: "Services techniques", es: "Oficios" },
+    desc: { en: "Labour + materials", fr: "Main-d'œuvre et matériaux", es: "Mano de obra + materiales" },
     items: [
       { description: { en: "Labour", fr: "Main-d'œuvre", es: "Mano de obra" }, quantity: 1, unitPrice: 0 },
       { description: { en: "Materials", fr: "Matériaux", es: "Materiales" }, quantity: 1, unitPrice: 0 },

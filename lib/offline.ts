@@ -13,7 +13,7 @@
 import { isValidSubscriptionId, legacyProActive, resolvePro } from "./plan";
 
 /** Bump the suffix when the cached shell must be discarded. Keep public/sw.js in sync. */
-export const SW_CACHE_NAME = "facturepro-shell-v1";
+export const SW_CACHE_NAME = "facturepro-shell-v2";
 
 export const OFFLINE_KEYS = {
   invoices: "fp_invoice_docs",
@@ -47,6 +47,8 @@ export type InvoiceRecord = {
   customTaxRate: number;
   discountPct: number;
   currency: string;
+  /** Missing on invoices saved before status existed. Those were already issued, so they read as sent. */
+  status?: "draft" | "sent" | "paid";
   createdAt: string;
   updatedAt: string;
 };
@@ -207,6 +209,7 @@ export function sanitizeInvoice(v: unknown): InvoiceRecord | null {
     customTaxRate: num(o.customTaxRate) ?? 0,
     discountPct: num(o.discountPct) ?? 0,
     currency: str(o.currency, 8),
+    status: o.status === "draft" || o.status === "sent" || o.status === "paid" ? o.status : "sent",
     createdAt,
     updatedAt,
   };

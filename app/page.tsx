@@ -1,9 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { jsPDF } from "jspdf";
-import autoTable from "jspdf-autotable";
-import { TAX_PRESETS, DEFAULT_TAX_PRESET, computeTaxes, formatRate } from "@/lib/tax";
+import { TAX_PRESETS, DEFAULT_TAX_PRESET } from "@/lib/tax";
 import { FREE_LIMIT, monthKey, countForThisMonth, resolvePro, isValidSubscriptionId, legacyProActive, migrateLegacyPlan } from "@/lib/plan";
 import { CheckoutConsent, LegalFooterLinks } from "@/components/LegalLinks";
 import { ManageSubscription } from "@/components/LegalClient";
@@ -14,6 +12,28 @@ import { BACKUP_SNOOZE_KEY, FREE_HISTORY_VISIBLE, LAST_EXPORT_KEY, MAX_HISTORY, 
 import { TradeQuoteLink, TRADEQUOTE_TEXT } from "@/components/TradeQuoteLink";
 import { ConnectionStatus, OfflineLock } from "@/components/OfflineStatus";
 import { PwaRegister } from "@/components/PwaRegister";
+import { InvoiceSheet } from "@/components/InvoiceSheet";
+import { buildInvoicePdf } from "@/lib/pdf";
+import {
+  blockingIssues,
+  cleanText,
+  csvFileName,
+  defaultNotes,
+  displayStatus,
+  formatLongDate,
+  formatMoney,
+  invoiceIssues,
+  invoicePdfName,
+  invoicesToCsv,
+  isDefaultNotes,
+  isLogoDataUrl,
+  isoDate,
+  nextInvoiceNumber,
+  priceLines,
+  sampleInvoice,
+  type InvoiceIssue,
+  type InvoiceStatus,
+} from "@/lib/invoice";
 import {
   OFFLINE_KEYS,
   loadOfflineState,
@@ -52,6 +72,35 @@ const TRADEQUOTE_DISMISSED_KEY = "fp_tradequote_dismissed";
 
 /* ───────────────────────── Tax presets (Canada) ───────────────────────── */
 
+function readLogoFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const max = 640;
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        reject(new Error("canvas"));
+        return;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL("image/png"));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("image"));
+    };
+    img.src = url;
+  });
+}
+
 /* ───────────────────────── Component ───────────────────────── */
 export default function Home() {
   const [view, setView] = useState<View>("app");
@@ -67,6 +116,10 @@ export default function Home() {
   const [customTaxRate, setCustomTaxRate] = useState(0);
   const [discountPct, setDiscountPct] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+  const [docStatus, setDocStatus] = useState<InvoiceStatus>("draft");
+  const [logo, setLogo] = useState<string | null>(null);
+  const [issues, setIssues] = useState<InvoiceIssue[]>([]);
+  const [welcomeOff, setWelcomeOff] = useState(false);
 
   const t = translations[lang];
 
@@ -117,7 +170,7 @@ export default function Home() {
     number: "",
     date: "",
     dueDate: "",
-    notes: "Paiement à 30 jours. Merci de votre confiance.",
+    notes: defaultNotes("fr"),
   });
 
   const [items, setItems] = useState<LineItem[]>([
@@ -147,6 +200,9 @@ export default function Home() {
       if (le > 0) setLastExport(le);
       setReminder(exportReminderDue({ lastExport: localStorage.getItem(LAST_EXPORT_KEY), snoozedAt: localStorage.getItem(BACKUP_SNOOZE_KEY), invoices: si ? JSON.parse(si) : [] }));
       setShowTradeQuote(localStorage.getItem(TRADEQUOTE_DISMISSED_KEY) !== "1");
+      const storedLogo = localStorage.getItem("fp_logo");
+      if (isLogoDataUrl(storedLogo)) setLogo(storedLogo);
+      setWelcomeOff(localStorage.getItem("fp_welcome") === "1");
       setHydrated(true);
     } catch {
       setHydrated(true);
@@ -223,10 +279,12 @@ export default function Home() {
       localStorage.setItem(OFFLINE_KEYS.clients, JSON.stringify(clients));
       localStorage.setItem(OFFLINE_KEYS.products, JSON.stringify(products));
       localStorage.setItem(OFFLINE_KEYS.outbox, JSON.stringify(outbox));
+      if (logo && isLogoDataUrl(logo)) localStorage.setItem("fp_logo", logo);
+      else localStorage.removeItem("fp_logo");
     } catch {
       /* ignore */
     }
-  }, [hydrated, invoicesThisMonth, savedInvoices, company, lang, currency, docs, clients, products, outbox]);
+  }, [hydrated, invoicesThisMonth, savedInvoices, company, lang, currency, docs, clients, products, outbox, logo]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -304,14 +362,9 @@ export default function Home() {
     })();
   }, []);
 
-  /* Default notes by language */
+  /* Default notes follow the language until the user writes their own. */
   useEffect(() => {
-    const defaults: Record<Lang, string> = {
-      en: "Payment due within 30 days. Thank you for your business.",
-      fr: "Paiement à 30 jours. Merci de votre confiance.",
-      es: "Pago a 30 días. Gracias por su confianza.",
-    };
-    setInvoiceMeta((prev) => ({ ...prev, notes: defaults[lang] }));
+    setInvoiceMeta((prev) => (isDefaultNotes(prev.notes) ? { ...prev, notes: defaultNotes(lang) } : prev));
   }, [lang]);
 
   const isLimitReached = plan === "free" && invoicesThisMonth >= FREE_LIMIT;
@@ -321,40 +374,22 @@ export default function Home() {
     () => projectStore({ invoices: docs, clients, products, outbox }),
     [docs, clients, products, outbox]
   );
-  const pendingCount = outbox.length;
   const pendingInvoiceIds = useMemo(
     () => new Set(outbox.filter((op) => op.entity === "invoice").map((op) => op.entityId)),
     [outbox]
   );
 
-  const currencyLocale =
-    currency === "CAD"
-      ? lang === "fr" ? "fr-CA" : "en-CA"
-      : currency === "USD" ? "en-US" : "fr-FR";
-
   const formatCurrency = useCallback(
-    (amount: number) =>
-      new Intl.NumberFormat(currencyLocale, {
-        style: "currency",
-        currency,
-        minimumFractionDigits: 2,
-      })
-        .format(amount)
-        .replace(/[\u202f\u00a0]/g, " "), // jsPDF core fonts can't render narrow no-break spaces (fr-CA)
-    [currency, currencyLocale]
+    (amount: unknown) => formatMoney(amount, currency, lang),
+    [currency, lang]
   );
 
-  const subtotal = useMemo(
-    () => items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0),
-    [items]
+  const priced = useMemo(
+    () => priceLines(items, discountPct, taxPreset, lang, customTaxRate),
+    [items, discountPct, taxPreset, lang, customTaxRate]
   );
-  const discountAmount = subtotal * (discountPct / 100);
-  const taxable = Math.max(0, subtotal - discountAmount);
-  const taxResult = useMemo(
-    () => computeTaxes(taxable, taxPreset, lang, customTaxRate),
-    [taxable, taxPreset, lang, customTaxRate]
-  );
-  const total = taxResult.total;
+  const { total } = priced;
+  const todayIso = isoDate(new Date());
 
   const addItem = () => {
     setItems((prev) => [
@@ -369,7 +404,14 @@ export default function Home() {
 
   const updateItem = (id: number, field: keyof LineItem, value: string | number) => {
     setItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, [field]: value } : item))
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        if (field === "quantity" || field === "unitPrice") {
+          const n = typeof value === "number" ? value : Number(value);
+          return { ...item, [field]: Number.isFinite(n) ? Math.min(1_000_000, Math.max(0, n)) : 0 };
+        }
+        return { ...item, [field]: value };
+      })
     );
   };
 
@@ -386,197 +428,32 @@ export default function Home() {
     );
   };
 
-  /* ─── PDF Generation ─── */
-  const generatePDF = () => {
-    const doc = new jsPDF();
-    const pageWidth = doc.internal.pageSize.getWidth();
-    const primary: [number, number, number] = [37, 99, 235];
-
-    const labels = {
-      en: { inv: "INVOICE", from: "FROM", to: "BILL TO", sub: "Subtotal", tot: "Total", due: "Balance Due", terms: "Terms" },
-      fr: { inv: "FACTURE", from: "DE", to: "FACTURER À", sub: "Sous-total", tot: "Total", due: "Solde dû", terms: "Conditions" },
-      es: { inv: "FACTURA", from: "DE", to: "FACTURAR A", sub: "Subtotal", tot: "Total", due: "Saldo", terms: "Condiciones" },
-    }[lang];
-
-    // Header band
-    doc.setFillColor(...primary);
-    doc.rect(0, 0, pageWidth, 28, "F");
-    doc.setTextColor(255, 255, 255);
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(18);
-    doc.text(labels.inv, 14, 18);
-
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
-    doc.text(`# ${invoiceMeta.number}`, pageWidth - 14, 12, { align: "right" });
-    doc.text(invoiceMeta.date, pageWidth - 14, 18, { align: "right" });
-    if (invoiceMeta.dueDate) {
-      doc.text(`${t.dueDate}: ${invoiceMeta.dueDate}`, pageWidth - 14, 24, { align: "right" });
-    }
-
-    // From / To
-    let y = 40;
-    doc.setTextColor(100);
-    doc.setFontSize(8);
-    doc.setFont("helvetica", "bold");
-    doc.text(labels.from, 14, y);
-    doc.text(labels.to, pageWidth / 2 + 4, y);
-
-    y += 6;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(11);
-    doc.setTextColor(20);
-    doc.text(company.name || (lang === "fr" ? "Votre entreprise" : "Your Business"), 14, y);
-    doc.text(client.name || "Client", pageWidth / 2 + 4, y);
-
-    y += 5;
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(9);
-    doc.setTextColor(70);
-    const leftLines = [
-      company.address,
-      company.city,
-      company.email,
-      company.phone,
-      company.bn ? `${lang === "fr" ? "NEQ/NE" : "BN"} : ${company.bn}` : "",
-      company.gst ? `${lang === "fr" ? "N° TPS/TVH" : "GST/HST #"} : ${company.gst}` : "",
-      company.qst ? `${lang === "fr" ? "N° TVQ" : "QST #"} : ${company.qst}` : "",
-    ].filter(Boolean);
-    const rightLines = [client.address, client.city, client.email].filter(Boolean);
-
-    leftLines.forEach((line, i) => doc.text(line, 14, y + i * 4.5));
-    rightLines.forEach((line, i) => doc.text(line, pageWidth / 2 + 4, y + i * 4.5));
-
-    const tableStart = Math.max(y + leftLines.length * 4.5, y + rightLines.length * 4.5) + 10;
-
-    const tableData = items.map((item) => [
-      item.description || "—",
-      String(item.quantity),
-      formatCurrency(item.unitPrice),
-      formatCurrency(item.quantity * item.unitPrice),
-    ]);
-
-    autoTable(doc, {
-      startY: tableStart,
-      head: [[t.description, t.qty, t.unitPrice, t.totalHT]],
-      body: tableData,
-      theme: "striped",
-      headStyles: {
-        fillColor: primary,
-        textColor: 255,
-        fontStyle: "bold",
-        fontSize: 9,
-      },
-      bodyStyles: { fontSize: 9 },
-      columnStyles: {
-        0: { cellWidth: 88 },
-        1: { cellWidth: 18, halign: "center" },
-        2: { cellWidth: 35, halign: "right" },
-        3: { cellWidth: 35, halign: "right" },
-      },
-      margin: { left: 14, right: 14 },
-    });
-
-    const finalY = (doc as any).lastAutoTable.finalY + 10;
-
-    // Totals
-    doc.setFontSize(10);
-    doc.setTextColor(80);
-    doc.setFont("helvetica", "normal");
-    let ty = finalY;
-    doc.text(labels.sub, pageWidth - 70, ty);
-    doc.text(formatCurrency(subtotal), pageWidth - 14, ty, { align: "right" });
-    ty += 6;
-    if (discountPct > 0) {
-      doc.text(`${lang === "fr" ? "Remise" : lang === "es" ? "Descuento" : "Discount"} (${discountPct}%)`, pageWidth - 70, ty);
-      doc.text(`-${formatCurrency(discountAmount)}`, pageWidth - 14, ty, { align: "right" });
-      ty += 6;
-    }
-    taxResult.lines.forEach((line) => {
-      doc.text(`${line.label} (${formatRate(line.rate, lang)})`, pageWidth - 70, ty);
-      doc.text(formatCurrency(line.amount), pageWidth - 14, ty, { align: "right" });
-      ty += 6;
-    });
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.setTextColor(...primary);
-    doc.text(labels.tot, pageWidth - 70, ty);
-    doc.text(formatCurrency(total), pageWidth - 14, ty, { align: "right" });
-
-    // Interac
-    let notesY = ty + 12;
-    if (company.interac) {
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(9);
-      doc.setTextColor(30);
-      doc.text("Interac e-Transfer:", 14, notesY);
-      doc.setFont("helvetica", "normal");
-      doc.text(company.interac, 50, notesY);
-      notesY += 8;
-    }
-
-    if (invoiceMeta.notes) {
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(9);
-      doc.setTextColor(100);
-      doc.text(labels.terms, 14, notesY);
-      doc.setFont("helvetica", "normal");
-      doc.setTextColor(60);
-      const split = doc.splitTextToSize(invoiceMeta.notes, pageWidth - 28);
-      doc.text(split, 14, notesY + 5);
-    }
-
-    // Watermark free
-    if (plan === "free") {
-      doc.setFontSize(36);
-      doc.setTextColor(220, 220, 220);
-      doc.setFont("helvetica", "bold");
-      doc.text(lang === "fr" ? "FACTUREPRO GRATUIT" : "FACTUREPRO FREE", pageWidth / 2, 155, {
-        align: "center",
-        angle: 28,
-      });
-    }
-
-    // Footer
-    doc.setFontSize(7);
-    doc.setTextColor(150);
-    doc.setFont("helvetica", "normal");
-    const footer =
-      plan === "pro"
-        ? lang === "fr" ? "Généré avec FacturePro Pro" : "Generated with FacturePro Pro"
-        : lang === "fr"
-          ? "Généré avec FacturePro Gratuit – facturepro.faitle.net"
-          : "Generated with FacturePro Free – Upgrade to remove watermark";
-    doc.text(footer, pageWidth / 2, 287, { align: "center" });
-
-    doc.save(`${lang === "fr" ? "facture" : "invoice"}-${invoiceMeta.number}.pdf`);
-  };
-
-  const persistInvoice = (keepDraft: boolean): string => {
+  const persistInvoice = (keepDraft: boolean, status: InvoiceStatus): string => {
     const now = new Date().toISOString();
     const existing = keepDraft && draftId ? directory.invoices.find((d) => d.id === draftId) : undefined;
     const id = existing?.id ?? `doc_${Date.now()}`;
     const doc: InvoiceRecord = {
       id,
-      number: invoiceMeta.number || `FAC-${new Date().getFullYear()}`,
-      clientName: client.name,
-      clientAddress: client.address,
-      clientCity: client.city,
-      clientEmail: client.email,
+      number: cleanText(invoiceMeta.number) || nextInvoiceNumber(new Date().getFullYear(), lang),
+      clientName: cleanText(client.name),
+      clientAddress: cleanText(client.address),
+      clientCity: cleanText(client.city),
+      clientEmail: cleanText(client.email),
       date: invoiceMeta.date,
       dueDate: invoiceMeta.dueDate,
       notes: invoiceMeta.notes,
       items: items.map((item) => ({
         id: String(item.id),
-        description: item.description,
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
+        description: cleanText(item.description),
+        quantity: Number.isFinite(item.quantity) ? item.quantity : 0,
+        unitPrice: Number.isFinite(item.unitPrice) ? item.unitPrice : 0,
       })),
       total,
       taxPreset,
       customTaxRate,
       discountPct,
       currency,
+      status,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -586,37 +463,116 @@ export default function Home() {
     return id;
   };
 
+  const loadDocument = (doc: InvoiceRecord, mode: "edit" | "copy") => {
+    setDraftId(mode === "edit" ? doc.id : null);
+    setDocStatus(mode === "copy" ? "draft" : doc.status === "draft" || doc.status === "paid" || doc.status === "sent" ? doc.status : "sent");
+    setClient({
+      name: cleanText(doc.clientName),
+      address: cleanText(doc.clientAddress),
+      city: cleanText(doc.clientCity),
+      email: cleanText(doc.clientEmail),
+    });
+    setInvoiceMeta({
+      number: mode === "copy" ? nextInvoiceNumber(new Date().getFullYear(), lang) : doc.number,
+      date: mode === "copy" ? isoDate(new Date()) : doc.date,
+      dueDate: mode === "copy" ? "" : doc.dueDate,
+      notes: doc.notes,
+    });
+    setItems(
+      doc.items.length
+        ? doc.items.map((it, i) => ({
+            id: Date.now() + i,
+            description: cleanText(it.description),
+            quantity: Number.isFinite(it.quantity) ? it.quantity : 0,
+            unitPrice: Number.isFinite(it.unitPrice) ? it.unitPrice : 0,
+          }))
+        : [{ id: Date.now(), description: "", quantity: 1, unitPrice: 0 }]
+    );
+    if (doc.taxPreset) setTaxPreset(doc.taxPreset);
+    setCustomTaxRate(Number.isFinite(doc.customTaxRate) ? doc.customTaxRate : 0);
+    setDiscountPct(Number.isFinite(doc.discountPct) ? Math.min(100, Math.max(0, doc.discountPct)) : 0);
+    if (doc.currency === "CAD" || doc.currency === "USD" || doc.currency === "EUR") setCurrency(doc.currency);
+    setIssues([]);
+    setWelcomeOff(true);
+    setView("app");
+    window.scrollTo({ top: 0 });
+  };
+
   const openInvoice = (id: string) => {
     const doc = directory.invoices.find((d) => d.id === id);
-    if (doc && plan === "pro") {
-      setDraftId(doc.id);
-      setClient({ name: doc.clientName, address: doc.clientAddress, city: doc.clientCity, email: doc.clientEmail });
-      setInvoiceMeta((prev) => ({ ...prev, number: doc.number, date: doc.date, dueDate: doc.dueDate, notes: doc.notes }));
-      setItems(
-        doc.items.length
-          ? doc.items.map((it, i) => ({
-              id: Number(it.id) || Date.now() + i,
-              description: it.description,
-              quantity: it.quantity,
-              unitPrice: it.unitPrice,
-            }))
-          : [{ id: Date.now(), description: "", quantity: 1, unitPrice: 0 }]
-      );
-      if (doc.taxPreset) setTaxPreset(doc.taxPreset);
-      setCustomTaxRate(doc.customTaxRate || 0);
-      setDiscountPct(doc.discountPct || 0);
-      if (doc.currency === "CAD" || doc.currency === "USD" || doc.currency === "EUR") setCurrency(doc.currency);
-      setView("app");
-      window.scrollTo({ top: 0 });
+    if (doc) {
+      loadDocument(doc, "edit");
       return;
     }
     const sum = savedInvoices.find((d) => d.id === id);
     if (!sum) return;
     setDraftId(null);
-    setClient({ name: sum.clientName, address: "", city: "", email: "" });
+    setDocStatus("sent");
+    setClient({ name: cleanText(sum.clientName), address: "", city: "", email: "" });
     setInvoiceMeta((prev) => ({ ...prev, number: sum.number, date: sum.date }));
+    setIssues([]);
     setView("app");
     window.scrollTo({ top: 0 });
+  };
+
+  const duplicateInvoice = (id: string) => {
+    const doc = directory.invoices.find((d) => d.id === id);
+    if (!doc) return;
+    loadDocument(doc, "copy");
+    flash(t.duplicated);
+  };
+
+  const startBlank = () => {
+    setDraftId(null);
+    setDocStatus("draft");
+    setClient({ name: "", address: "", city: "", email: "" });
+    setItems([{ id: Date.now(), description: "", quantity: 1, unitPrice: 0 }]);
+    setInvoiceMeta({
+      number: nextInvoiceNumber(new Date().getFullYear(), lang),
+      date: isoDate(new Date()),
+      dueDate: "",
+      notes: defaultNotes(lang),
+    });
+    setDiscountPct(0);
+    setIssues([]);
+    setWelcomeOff(true);
+    try { localStorage.setItem("fp_welcome", "1"); } catch { /* ignore */ }
+    setView("app");
+  };
+
+  const loadSample = () => {
+    const sample = sampleInvoice(lang);
+    if (!cleanText(company.name)) setCompany(sample.company);
+    setClient(sample.client);
+    setItems(sample.items.map((item, index) => ({ id: index + 1, ...item })));
+    setInvoiceMeta({ number: sample.number, date: sample.date, dueDate: sample.dueDate, notes: sample.notes });
+    setTaxPreset(sample.taxPreset);
+    setCustomTaxRate(0);
+    setDiscountPct(0);
+    setCurrency("CAD");
+    setDocStatus("draft");
+    setDraftId(null);
+    setIssues([]);
+    setWelcomeOff(true);
+    try { localStorage.setItem("fp_welcome", "1"); } catch { /* ignore */ }
+    setView("app");
+    flash(t.sampleLoaded, 3200);
+  };
+
+  const chooseStatus = (status: InvoiceStatus) => {
+    setDocStatus(status);
+    if (draftId) persistInvoice(true, status);
+  };
+
+  const setStoredStatus = (id: string, status: InvoiceStatus) => {
+    const doc = directory.invoices.find((d) => d.id === id);
+    if (!doc) return;
+    const now = new Date().toISOString();
+    const onlineNow = typeof navigator === "undefined" ? true : navigator.onLine;
+    const saved = saveInvoice(storeRef.current, { ...doc, status, updatedAt: now }, now, onlineNow);
+    applyStore(saved.store);
+    if (draftId === id) setDocStatus(status);
+    flash(t.statusSaved);
   };
 
   const handleGenerate = () => {
@@ -625,18 +581,65 @@ export default function Home() {
       setShowUpgrade(true);
       return;
     }
-    generatePDF();
-    setToast(lang === "fr" ? "PDF téléchargé ✓" : lang === "es" ? "PDF descargado ✓" : "PDF downloaded ✓");
-    setTimeout(() => setToast(null), 2500);
-    const keepDraft = plan === "pro" && !!draftId;
-    persistInvoice(keepDraft);
+    const found = invoiceIssues({
+      clientName: client.name,
+      clientEmail: client.email,
+      companyEmail: company.email,
+      lines: priced.lines,
+      date: invoiceMeta.date,
+      dueDate: invoiceMeta.dueDate,
+    });
+    setIssues(found);
+    const blocking = blockingIssues(found);
+    if (blocking.length) {
+      const message = blocking[0] === "client" ? t.errClient : blocking[0] === "lines" ? t.errLines : blocking[0] === "clientEmail" ? t.errClientEmail : t.errCompanyEmail;
+      flash(message);
+      return;
+    }
+    const issued: InvoiceStatus = docStatus === "draft" ? "sent" : docStatus;
+    buildInvoicePdf({
+      lang,
+      currency,
+      plan,
+      logo,
+      company,
+      client,
+      number: invoiceMeta.number,
+      date: invoiceMeta.date,
+      dueDate: invoiceMeta.dueDate,
+      notes: invoiceMeta.notes,
+      status: issued,
+      items,
+      discountPct,
+      taxPreset,
+      customTaxRate,
+    }).save(invoicePdfName(invoiceMeta.number, lang));
+    setDocStatus(issued);
+    const keepDraft = !!draftId;
+    persistInvoice(keepDraft, issued);
+    flash(docStatus === "draft" ? t.issued : lang === "fr" ? "PDF téléchargé." : lang === "es" ? "PDF descargado." : "PDF downloaded.");
     if (!keepDraft) {
       setDraftId(null);
       setInvoicesThisMonth(invoicesThisMonth + 1);
-      setInvoiceMeta((prev) => ({
-        ...prev,
-        number: `${lang === "fr" ? "FAC" : "INV"}-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 9000) + 1000)}`,
-      }));
+      setInvoiceMeta((prev) => ({ ...prev, number: nextInvoiceNumber(new Date().getFullYear(), lang) }));
+    }
+  };
+
+  const onLogoFile = async (file: File | undefined) => {
+    if (!file || plan !== "pro") return;
+    if (!/^image\/(png|jpeg)$/.test(file.type) || file.size > 4_000_000) {
+      flash(t.logoBad);
+      return;
+    }
+    try {
+      const dataUrl = await readLogoFile(file);
+      if (!isLogoDataUrl(dataUrl)) {
+        flash(t.logoBad);
+        return;
+      }
+      setLogo(dataUrl);
+    } catch {
+      flash(t.logoBad);
     }
   };
 
@@ -647,10 +650,26 @@ export default function Home() {
   };
   const handleSave = () => {
     if (!connReady || plan !== "pro" || locked) return;
-    const id = persistInvoice(true);
+    const id = persistInvoice(true, docStatus);
     setDraftId(id);
     flash(typeof navigator !== "undefined" && navigator.onLine ? t.offlineSaved : t.offlineQueued);
   };
+  const exportCsv = () => {
+    if (directory.invoices.length === 0) {
+      flash(t.csvEmpty);
+      return;
+    }
+    const csv = invoicesToCsv(directory.invoices, lang);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = csvFileName(lang);
+    anchor.click();
+    URL.revokeObjectURL(url);
+    flash(t.csvExported);
+  };
+
   const exportData = () => {
     try {
       setLastExport(downloadBackup(lang));
@@ -692,6 +711,14 @@ export default function Home() {
   };
   const visibleInvoices = plan === "pro" ? savedInvoices : savedInvoices.slice(0, FREE_HISTORY_VISIBLE);
   const hiddenInvoices = savedInvoices.length - visibleInvoices.length;
+  const showWelcome = hydrated && !welcomeOff && !cleanText(company.name) && savedInvoices.length === 0 && !cleanText(client.name);
+  const previewBlank = priced.lines.every((line) => !line.description && line.amount === 0) && !cleanText(client.name) && !cleanText(company.name);
+  const shownStatus = displayStatus(docStatus, invoiceMeta.dueDate, todayIso);
+  const field = "w-full rounded-lg border border-line bg-white px-3 py-2 text-sm text-ink placeholder:text-ink-faint";
+  const statusOf = (id: string, due: string) => {
+    const doc = directory.invoices.find((d) => d.id === id);
+    return displayStatus(doc?.status, doc?.dueDate || due, todayIso);
+  };
 
   const handleUpgrade = async (selected: "monthly" | "yearly") => {
     setLoadingCheckout(true);
@@ -716,28 +743,28 @@ export default function Home() {
 
   /* ───────────────────────── Render ───────────────────────── */
   return (
-    <div className="min-h-screen bg-slate-50">
-      {/* Header */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div className="min-h-screen bg-paper pb-20 md:pb-0">
+      <header className="sticky top-0 z-30 border-b border-line bg-paper/95 backdrop-blur">
         <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
-          <div
-            className="flex items-center gap-2.5 cursor-pointer shrink-0"
+          <button
+            type="button"
+            className="flex items-center gap-2.5 shrink-0 text-left"
             onClick={() => setView("app")}
           >
-            <div className="w-8 h-8 bg-gradient-to-br from-blue-600 to-indigo-600 rounded-lg flex items-center justify-center shadow-sm">
-              <span className="text-white font-bold text-sm">F</span>
+            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-ink">
+              <span className="font-serif text-sm text-white">F</span>
             </div>
             <div className="hidden sm:block">
-              <div className="font-bold text-base text-slate-900 leading-tight">{t.brand}</div>
-              <p className="text-[10px] text-slate-500">
+              <div className="font-serif text-base leading-tight text-ink">{t.brand}</div>
+              <p className="text-[10px] text-ink-faint">
                 {plan === "pro" ? (
-                  <span className="text-emerald-600 font-semibold">{t.proBadge}</span>
+                  <span className="font-semibold text-pine">{t.proBadge}</span>
                 ) : (
                   t.free
                 )}
               </p>
             </div>
-          </div>
+          </button>
 
           <nav className="hidden md:flex items-center gap-0.5">
             {(["app", "history", "pricing"] as View[]).map((v) => (
@@ -746,8 +773,8 @@ export default function Home() {
                 onClick={() => setView(v)}
                 className={`px-3 py-1.5 rounded-lg text-sm font-medium transition ${
                   view === v
-                    ? "bg-slate-100 text-slate-900"
-                    : "text-slate-600 hover:bg-slate-50"
+                    ? "bg-white text-ink shadow-sm"
+                    : "text-ink-soft hover:bg-white/70"
                 }`}
               >
                 {v === "app" ? t.create : v === "history" ? t.history : t.pricing}
@@ -765,8 +792,8 @@ export default function Home() {
               className="text-xs border border-slate-200 rounded-md px-2 py-1.5 bg-white"
               aria-label={t.language}
             >
-              <option value="en">EN</option>
               <option value="fr">FR</option>
+              <option value="en">EN</option>
               <option value="es">ES</option>
             </select>
             <select
@@ -781,7 +808,7 @@ export default function Home() {
             </select>
 
             {plan === "free" && (
-              <span className="hidden lg:inline text-xs text-slate-500">
+              <span className="hidden text-xs text-ink-faint lg:inline" title={t.usedThisMonth}>
                 {invoicesThisMonth}/{FREE_LIMIT}
               </span>
             )}
@@ -790,9 +817,10 @@ export default function Home() {
             {plan === "free" ? (
               <button
                 onClick={() => setView("pricing")}
-                className="bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white px-3 py-1.5 rounded-lg text-sm font-semibold shadow-sm transition"
+                className="rounded-lg bg-ink px-3 py-1.5 text-sm font-semibold text-white hover:bg-pine-dark"
               >
-                {t.upgrade}
+                <span className="sm:hidden">{t.upgradeShort}</span>
+                <span className="hidden sm:inline">{t.upgrade}</span>
               </button>
             ) : (
               <span className="bg-emerald-50 text-emerald-700 text-xs font-semibold px-2.5 py-1 rounded-full border border-emerald-100">
@@ -831,14 +859,14 @@ export default function Home() {
                 onClick={() => handleUpgrade("monthly")}
                 className="w-full bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white py-3 rounded-xl font-semibold"
               >
-                {loadingCheckout ? "…" : t.monthly}
+                {loadingCheckout ? t.loading : t.monthly}
               </button>
               <button
                 disabled={loadingCheckout}
                 onClick={() => handleUpgrade("yearly")}
                 className="w-full bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white py-3 rounded-xl font-semibold"
               >
-                {loadingCheckout ? "…" : t.yearly}{" "}
+                {loadingCheckout ? t.loading : t.yearly}{" "}
                 <span className="text-indigo-200 text-sm">{t.yearlyBonus}</span>
               </button>
               <button
@@ -900,19 +928,19 @@ export default function Home() {
                 </button>
               </div>
 
-              <div className="bg-gradient-to-b from-blue-600 to-indigo-700 rounded-2xl p-6 shadow-xl text-white relative">
+              <div className="relative rounded-2xl bg-ink p-6 text-white shadow-paper">
                 <div className="absolute top-4 right-4 bg-amber-400 text-amber-900 text-xs font-bold px-2.5 py-1 rounded-full">
                   {t.popular}
                 </div>
-                <div className="text-sm font-semibold text-blue-100 uppercase tracking-wide mb-1">
+                <div className="mb-1 text-sm font-semibold uppercase tracking-wide text-white/70">
                   {t.proPlan}
                 </div>
                 <div className="flex items-end gap-1 mb-1">
                   <span className="text-4xl font-bold">{t.proPrice}</span>
-                  <span className="text-blue-200 mb-1">{t.perMonth}</span>
+                  <span className="mb-1 text-white/70">{t.perMonth}</span>
                 </div>
-                <p className="text-blue-100 text-sm mb-1">{t.orYearly}</p>
-                <p className="text-blue-200 text-xs mb-6">{t.cancelAnytime}</p>
+                <p className="mb-1 text-sm text-white/80">{t.orYearly}</p>
+                <p className="mb-6 text-xs text-white/60">{t.cancelAnytime}</p>
                 <ul className="space-y-2.5 text-sm mb-8">
                   {[
                     t.featureUnlimited,
@@ -932,14 +960,14 @@ export default function Home() {
                   <button
                     disabled={loadingCheckout}
                     onClick={() => handleUpgrade("monthly")}
-                    className="w-full bg-white text-blue-700 py-2.5 rounded-xl font-semibold hover:bg-blue-50 disabled:opacity-60"
+                    className="w-full rounded-xl bg-white py-2.5 font-semibold text-ink hover:bg-paper disabled:opacity-60"
                   >
                     {t.startMonthly}
                   </button>
                   <button
                     disabled={loadingCheckout}
                     onClick={() => handleUpgrade("yearly")}
-                    className="w-full bg-blue-500/30 text-white py-2.5 rounded-xl font-medium hover:bg-blue-500/40 border border-white/20 disabled:opacity-60"
+                    className="w-full rounded-xl border border-white/20 bg-white/10 py-2.5 font-medium text-white hover:bg-white/15 disabled:opacity-60"
                   >
                     {t.startYearly}
                   </button>
@@ -958,67 +986,67 @@ export default function Home() {
         {/* ───── HISTORY ───── */}
         {view === "history" && (
           <div>
-            <div className="flex items-center justify-between mb-6 flex-wrap gap-2">
-              <h2 className="text-2xl font-bold text-slate-900">{t.historyTitle}</h2>
-              {plan === "free" && (
-                <span className="text-xs bg-amber-50 text-amber-700 px-3 py-1 rounded-full">
-                  {t.historyLimit}
-                </span>
-              )}
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-serif text-2xl text-ink">{t.historyTitle}</h2>
+                {plan === "free" && <p className="mt-1 text-xs text-ink-faint">{t.historyLimit}</p>}
+              </div>
+              <button type="button" onClick={exportCsv} data-testid="export-csv" className="rounded-full border border-line bg-white px-3 py-1.5 text-sm font-medium text-ink hover:border-pine">
+                {t.exportCsv}
+              </button>
             </div>
             <BackupPanel lang={lang} t={t} lastExport={lastExport} onExport={exportData} onImported={onImported} />
             {savedInvoices.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center">
-                <p className="text-slate-500 mb-4">{t.noInvoices}</p>
-                <button
-                  onClick={() => setView("app")}
-                  className="text-blue-600 font-medium hover:underline"
-                >
-                  {t.createFirst}
-                </button>
+              <div className="rounded-2xl border border-line bg-paper-card px-6 py-12 text-center shadow-paper">
+                <p className="font-serif text-xl text-ink">{t.noInvoices}</p>
+                <p className="mx-auto mt-2 max-w-md text-sm text-ink-soft">{t.emptyPreviewBody}</p>
+                <div className="mt-5 flex flex-wrap justify-center gap-3">
+                  <button type="button" onClick={loadSample} className="rounded-full bg-pine px-4 py-2 text-sm font-semibold text-white hover:bg-pine-dark">{t.welcomeSample}</button>
+                  <button type="button" onClick={startBlank} className="rounded-full border border-line bg-white px-4 py-2 text-sm font-medium text-ink">{t.createFirst}</button>
+                </div>
               </div>
             ) : (
-              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead className="bg-slate-50 text-slate-600">
-                      <tr>
-                        <th className="text-left px-5 py-3 font-medium">{t.number}</th>
-                        <th className="text-left px-5 py-3 font-medium">{t.client}</th>
-                        <th className="text-left px-5 py-3 font-medium">{t.date}</th>
-                        <th className="text-right px-5 py-3 font-medium">{t.totalTTC}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {visibleInvoices.map((inv) => (
-                        <tr key={inv.id} className="border-t border-slate-100 hover:bg-slate-50">
-                          <td className="px-5 py-3 font-medium text-slate-900">
-                            {inv.number}
-                            {pendingInvoiceIds.has(inv.id) && (
-                              <span className="ml-2 text-[10px] font-semibold uppercase tracking-wide text-amber-700">{t.pendingBadge}</span>
-                            )}
-                          </td>
-                          <td className="px-5 py-3 text-slate-600">{inv.clientName}</td>
-                          <td className="px-5 py-3 text-slate-500">{inv.date}</td>
-                          <td className="px-5 py-3 text-right font-medium">
-                            {formatCurrency(inv.total)}
-                            <button
-                              type="button"
-                              onClick={() => openInvoice(inv.id)}
-                              className="ml-3 text-xs font-medium text-blue-600 hover:underline"
-                            >
-                              {t.editInvoice}
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+              <div className="overflow-hidden rounded-2xl border border-line bg-paper-card shadow-paper">
+                <ul>
+                  {visibleInvoices.map((inv) => {
+                    const status = statusOf(inv.id, inv.date);
+                    const statusLabel = status === "draft" ? t.statusDraft : status === "paid" ? t.statusPaid : status === "overdue" ? t.statusOverdue : t.statusSent;
+                    const statusClass = status === "paid" ? "bg-pine-soft text-pine" : status === "overdue" ? "bg-amber-50 text-brass" : status === "draft" ? "bg-paper text-ink-soft" : "bg-white text-ink";
+                    return (
+                      <li key={inv.id} className="border-t border-line px-4 py-3 first:border-t-0 sm:px-5">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-medium text-ink">
+                              {cleanText(inv.number) || "—"}
+                              {pendingInvoiceIds.has(inv.id) && <span className="ml-2 text-[10px] font-semibold uppercase tracking-wide text-brass">{t.pendingBadge}</span>}
+                            </p>
+                            <p className="truncate text-sm text-ink-soft">{cleanText(inv.clientName) || "—"}</p>
+                            <p className="text-xs text-ink-faint">{formatLongDate(inv.date, lang) || cleanText(inv.date) || "—"}</p>
+                          </div>
+                          <div className="text-right">
+                            <p className="font-medium text-ink">{formatCurrency(inv.total)}</p>
+                            <span className={`mt-1 inline-block rounded-full border border-line px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${statusClass}`}>{statusLabel}</span>
+                          </div>
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+                          <button type="button" onClick={() => openInvoice(inv.id)} className="font-medium text-pine hover:underline">{t.editInvoice}</button>
+                          {directory.invoices.some((d) => d.id === inv.id) && (
+                            <>
+                              <button type="button" onClick={() => duplicateInvoice(inv.id)} data-testid="duplicate-invoice" className="font-medium text-ink-soft hover:text-ink">{t.duplicate}</button>
+                              <button type="button" onClick={() => setStoredStatus(inv.id, "sent")} className="text-ink-soft hover:text-ink">{t.markSent}</button>
+                              <button type="button" onClick={() => setStoredStatus(inv.id, "paid")} className="text-ink-soft hover:text-ink">{t.markPaid}</button>
+                              <button type="button" onClick={() => setStoredStatus(inv.id, "draft")} className="text-ink-faint hover:text-ink">{t.markDraft}</button>
+                            </>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
                 {hiddenInvoices > 0 && (
-                  <p className="px-5 py-3 text-xs text-slate-500 border-t border-slate-100">
+                  <p className="border-t border-line px-5 py-3 text-xs text-ink-faint">
                     +{hiddenInvoices} {t.historyHidden}{" "}
-                    <button onClick={() => setView("pricing")} className="text-blue-600 font-medium hover:underline">{t.upgrade}</button>
+                    <button onClick={() => setView("pricing")} className="font-medium text-pine hover:underline">{t.upgrade}</button>
                   </p>
                 )}
               </div>
@@ -1027,7 +1055,7 @@ export default function Home() {
               <section data-testid="client-list" className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
                 <h3 className="font-semibold text-slate-900 mb-3">{t.clientsTitle}</h3>
                 {directory.clients.length === 0 ? (
-                  <p className="text-sm text-slate-500">{t.noClients}</p>
+                  <p className="text-sm text-ink-soft">{t.noClients} {t.clientsHint}</p>
                 ) : (
                   <ul className="space-y-2 text-sm">
                     {directory.clients.map((c) => (
@@ -1052,13 +1080,26 @@ export default function Home() {
               <section data-testid="product-list" className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
                 <h3 className="font-semibold text-slate-900 mb-3">{t.productsTitle}</h3>
                 {directory.products.length === 0 ? (
-                  <p className="text-sm text-slate-500">{t.noProducts}</p>
+                  <p className="text-sm text-ink-soft">{t.noProducts} {t.productsHint}</p>
                 ) : (
-                  <ul className="space-y-2 text-sm text-slate-800">
+                  <ul className="space-y-2 text-sm text-ink">
                     {directory.products.map((p) => (
-                      <li key={p.id} className="flex justify-between gap-3">
-                        <span>{p.name}</span>
-                        <span className="text-slate-500">{formatCurrency(p.unitPrice)}</span>
+                      <li key={p.id} className="flex items-center justify-between gap-3">
+                        <span className="min-w-0 truncate">{cleanText(p.name)}</span>
+                        <span className="flex items-center gap-3">
+                          <span className="text-ink-soft">{formatCurrency(p.unitPrice)}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setItems((prev) => [...prev, { id: Date.now(), description: p.name, quantity: 1, unitPrice: p.unitPrice }]);
+                              setView("app");
+                              window.scrollTo({ top: 0 });
+                            }}
+                            className="text-xs font-medium text-pine hover:underline"
+                          >
+                            {t.addToInvoice}
+                          </button>
+                        </span>
                       </li>
                     ))}
                   </ul>
@@ -1071,18 +1112,27 @@ export default function Home() {
         {/* ───── APP ───── */}
         {view === "app" && (
           <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
-            {plan === "free" && (
-              <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-800 flex flex-wrap items-center justify-between gap-2">
+            {showWelcome ? (
+              <section className="order-0 xl:col-span-5 rounded-2xl border border-line bg-paper-card px-5 py-6 shadow-paper sm:px-8 sm:py-8">
+                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-pine">{t.welcomeKicker}</p>
+                <h1 className="mt-2 max-w-xl font-serif text-3xl leading-tight text-ink sm:text-4xl">{t.welcomeTitle}</h1>
+                <p className="mt-3 max-w-2xl text-sm leading-relaxed text-ink-soft sm:text-base">{t.welcomeBody}</p>
+                <div className="mt-5 flex flex-wrap gap-3">
+                  <button type="button" onClick={loadSample} data-testid="load-sample-hero" className="rounded-full bg-pine px-4 py-2.5 text-sm font-semibold text-white hover:bg-pine-dark">{t.welcomeSample}</button>
+                  <button type="button" onClick={startBlank} className="rounded-full border border-line bg-white px-4 py-2.5 text-sm font-medium text-ink">{t.welcomeStart}</button>
+                </div>
+                <ul className="mt-5 flex flex-col gap-1.5 text-sm text-ink-soft sm:flex-row sm:gap-6">
+                  <li>{t.pointTax}</li>
+                  <li>{t.pointLocal}</li>
+                  <li>{t.pointPrice}</li>
+                </ul>
+              </section>
+            ) : plan === "free" ? (
+              <div className="order-0 xl:col-span-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper-card px-4 py-3 text-sm text-ink">
                 <h1 className="text-sm font-normal">{t.hero}</h1>
-                <button
-                  type="button"
-                  onClick={() => setView("pricing")}
-                  className="text-blue-700 font-semibold hover:underline whitespace-nowrap"
-                >
-                  {t.seePricing} →
-                </button>
+                <button type="button" onClick={() => setView("pricing")} className="whitespace-nowrap font-semibold text-pine hover:underline">{t.seePricing} →</button>
               </div>
-            )}
+            ) : null}
             {showTradeQuote && (
               <div
                 role="region"
@@ -1119,10 +1169,25 @@ export default function Home() {
                 </span>
               </div>
             )}
-            {/* Form – 3 cols */}
-            <div className="xl:col-span-3 space-y-5">
-              {/* Templates */}
-              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <div className="order-2 space-y-5 xl:order-none xl:col-span-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={loadSample} data-testid="load-sample" className="rounded-full bg-pine px-3 py-1.5 text-sm font-semibold text-white hover:bg-pine-dark">{t.welcomeSample}</button>
+                <button type="button" onClick={startBlank} className="rounded-full border border-line bg-white px-3 py-1.5 text-sm font-medium text-ink">{t.newInvoice}</button>
+                <div className="ml-auto flex items-center gap-2 text-xs">
+                  {(["draft", "sent", "paid"] as InvoiceStatus[]).map((status) => (
+                    <button
+                      key={status}
+                      type="button"
+                      onClick={() => chooseStatus(status)}
+                      className={`rounded-full border px-2.5 py-1 font-medium ${docStatus === status ? "border-pine bg-pine-soft text-pine" : "border-line bg-white text-ink-soft"}`}
+                    >
+                      {status === "draft" ? t.statusDraft : status === "sent" ? t.statusSent : t.statusPaid}
+                    </button>
+                  ))}
+                  {shownStatus === "overdue" && <span className="font-semibold text-brass">{t.statusOverdue}</span>}
+                </div>
+              </div>
+              <div className="rounded-xl border border-line bg-paper-card p-4 shadow-paper">
                 <h2 className="text-sm font-semibold text-slate-700 mb-3">{t.template}</h2>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {TEMPLATES.map((tpl) => (
@@ -1144,7 +1209,7 @@ export default function Home() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                 <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                   <h2 className="font-semibold text-slate-800 mb-4 flex items-center gap-2">
-                    <span className="w-6 h-6 bg-blue-100 text-blue-700 rounded text-xs flex items-center justify-center font-bold">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-md bg-pine-soft text-xs font-bold text-pine">
                       1
                     </span>
                     {t.yourCompany}
@@ -1204,10 +1269,34 @@ export default function Home() {
                     />
                     <input
                       placeholder={t.interac}
+                      aria-label={t.interac}
                       value={company.interac}
                       onChange={(e) => setCompany({ ...company, interac: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
+                      className={field}
                     />
+                    {plan === "pro" ? (
+                      <div className="flex items-center gap-3 pt-1">
+                        <label className="cursor-pointer text-xs font-medium text-pine hover:underline">
+                          {t.logoAdd}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg"
+                            className="sr-only"
+                            onChange={(e) => {
+                              onLogoFile(e.target.files?.[0]);
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                        {logo && (
+                          <button type="button" onClick={() => setLogo(null)} className="text-xs text-ink-faint hover:text-ink">{t.logoRemove}</button>
+                        )}
+                        <span className="text-[11px] text-ink-faint">{t.logoHint}</span>
+                      </div>
+                    ) : (
+                      <p className="pt-1 text-[11px] text-ink-faint">{t.logoLocked}</p>
+                    )}
+                    {issues.includes("companyEmail") && <p className="text-xs text-brass">{t.errCompanyEmail}</p>}
                     <button
                       type="button"
                       onClick={() => { setView("history"); window.scrollTo({ top: 0 }); }}
@@ -1220,7 +1309,7 @@ export default function Home() {
 
                 <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                   <h2 className="font-semibold text-slate-800 mb-4 flex items-center gap-2">
-                    <span className="w-6 h-6 bg-blue-100 text-blue-700 rounded text-xs flex items-center justify-center font-bold">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-md bg-pine-soft text-xs font-bold text-pine">
                       2
                     </span>
                     {t.clientSection}
@@ -1246,10 +1335,14 @@ export default function Home() {
                     )}
                     <input
                       placeholder={t.clientName}
+                      aria-label={t.clientName}
+                      aria-invalid={issues.includes("client")}
                       value={client.name}
                       onChange={(e) => setClient({ ...client, name: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
+                      className={field}
                     />
+                    {issues.includes("client") && <p className="text-xs text-brass">{t.errClient}</p>}
+                    {issues.includes("clientEmail") && <p className="text-xs text-brass">{t.errClientEmail}</p>}
                     <input
                       placeholder={t.address}
                       value={client.address}
@@ -1275,7 +1368,7 @@ export default function Home() {
               {/* Invoice meta */}
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                 <h2 className="font-semibold text-slate-800 mb-4 flex items-center gap-2">
-                  <span className="w-6 h-6 bg-blue-100 text-blue-700 rounded text-xs flex items-center justify-center font-bold">
+                  <span className="flex h-6 w-6 items-center justify-center rounded-md bg-pine-soft text-xs font-bold text-pine">
                     3
                   </span>
                   {t.invoiceSection}
@@ -1320,7 +1413,7 @@ export default function Home() {
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
                 <div className="flex items-center justify-between mb-4">
                   <h2 className="font-semibold text-slate-800 flex items-center gap-2">
-                    <span className="w-6 h-6 bg-blue-100 text-blue-700 rounded text-xs flex items-center justify-center font-bold">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-md bg-pine-soft text-xs font-bold text-pine">
                       4
                     </span>
                     {t.items}
@@ -1355,11 +1448,20 @@ export default function Home() {
                     </button>
                   </div>
                 </div>
+                {issues.includes("lines") && <p className="mb-2 text-xs text-brass">{t.errLines}</p>}
+                {issues.includes("dueBefore") && <p className="mb-2 text-xs text-brass">{t.dueBefore}</p>}
+                <div className="mb-1 hidden grid-cols-[1fr_5rem_7rem_6rem_2rem] gap-2 text-[10px] uppercase tracking-wide text-ink-faint sm:grid">
+                  <span>{t.description}</span>
+                  <span>{t.qty}</span>
+                  <span>{t.unitPrice}</span>
+                  <span className="text-right">{t.totalHT}</span>
+                  <span />
+                </div>
                 <div className="space-y-2.5">
                   {items.map((item) => (
                     <div
                       key={item.id}
-                      className="flex flex-col sm:flex-row gap-2 items-start sm:items-center"
+                      className="grid grid-cols-[1fr_auto] gap-2 sm:grid-cols-[1fr_5rem_7rem_6rem_2rem] sm:items-center"
                     >
                       <input
                         placeholder={t.description}
@@ -1367,7 +1469,7 @@ export default function Home() {
                         onChange={(e) =>
                           updateItem(item.id, "description", e.target.value)
                         }
-                        className="flex-1 px-3 py-2 border border-slate-200 rounded-lg text-sm w-full"
+                        className="col-span-2 w-full rounded-lg border border-line px-3 py-2 text-sm sm:col-span-1"
                       />
                       <input
                         type="number"
@@ -1418,110 +1520,32 @@ export default function Home() {
               </div>
             </div>
 
-            {/* Sidebar – Preview + Summary (2 cols) */}
-            <div className="xl:col-span-2 space-y-5">
-              {/* Live preview card */}
-              <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden sticky top-20">
-                <div className="bg-slate-800 text-white px-4 py-2.5 text-xs font-medium flex items-center justify-between">
+            <div className="order-1 space-y-5 xl:order-none xl:col-span-2">
+              <div className="overflow-hidden rounded-xl border border-line bg-paper-card shadow-paper xl:sticky xl:top-20">
+                <div className="flex items-center justify-between border-b border-line px-4 py-2.5 text-xs font-medium text-ink-soft">
                   <span>{t.livePreview}</span>
-                  <span className="opacity-70">{invoiceMeta.number}</span>
+                  <span>{t.previewNote}</span>
                 </div>
-                <div className="p-5 preview-scroll max-h-[420px] overflow-y-auto text-sm">
-                  <div className="flex justify-between items-start mb-4">
-                    <div>
-                      <div className="text-lg font-bold text-blue-600">
-                        {lang === "fr" ? "FACTURE" : lang === "es" ? "FACTURA" : "INVOICE"}
-                      </div>
-                      <div className="text-xs text-slate-500 mt-1">
-                        {invoiceMeta.date}
-                        {invoiceMeta.dueDate && ` · ${t.dueDate} ${invoiceMeta.dueDate}`}
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="font-semibold text-slate-900">
-                        {company.name || (lang === "fr" ? "Votre entreprise" : "Your Business")}
-                      </div>
-                      <div className="text-xs text-slate-500">
-                        {[company.city, company.email].filter(Boolean).join(" · ")}
-                      </div>
-                      {(company.gst || company.qst) && (
-                        <div className="text-[10px] text-slate-400">
-                          {[
-                            company.gst && `${lang === "fr" ? "TPS" : "GST"} ${company.gst}`,
-                            company.qst && `${lang === "fr" ? "TVQ" : "QST"} ${company.qst}`,
-                          ].filter(Boolean).join(" · ")}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="mb-4">
-                    <div className="text-[10px] uppercase tracking-wide text-slate-400 font-semibold">
-                      {t.billTo}
-                    </div>
-                    <div className="font-medium text-slate-800">
-                      {client.name || "—"}
-                    </div>
-                    <div className="text-xs text-slate-500">
-                      {[client.city, client.email].filter(Boolean).join(" · ")}
-                    </div>
-                  </div>
-
-                  <table className="w-full text-xs mb-4">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-slate-500">
-                        <th className="text-left py-1.5 font-medium">{t.description}</th>
-                        <th className="text-right py-1.5 font-medium">{t.qty}</th>
-                        <th className="text-right py-1.5 font-medium">{t.totalHT}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {items.map((item) => (
-                        <tr key={item.id} className="border-b border-slate-50">
-                          <td className="py-1.5 text-slate-700">
-                            {item.description || "—"}
-                          </td>
-                          <td className="py-1.5 text-right text-slate-600">
-                            {item.quantity}
-                          </td>
-                          <td className="py-1.5 text-right font-medium">
-                            {formatCurrency(item.quantity * item.unitPrice)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-
-                  <div className="space-y-1 text-xs">
-                    <div className="flex justify-between text-slate-600">
-                      <span>{t.totalHT}</span>
-                      <span>{formatCurrency(subtotal)}</span>
-                    </div>
-                    {discountPct > 0 && (
-                      <div className="flex justify-between text-emerald-600">
-                        <span>{lang === "fr" ? "Remise" : lang === "es" ? "Descuento" : "Discount"} ({discountPct}%)</span>
-                        <span>-{formatCurrency(discountAmount)}</span>
-                      </div>
-                    )}
-                    {taxResult.lines.map((line) => (
-                      <div key={line.code} className="flex justify-between text-slate-600">
-                        <span>
-                          {line.label} ({formatRate(line.rate, lang)})
-                        </span>
-                        <span>{formatCurrency(line.amount)}</span>
-                      </div>
-                    ))}
-                    <div className="flex justify-between text-base font-bold text-blue-700 pt-1 border-t border-slate-100">
-                      <span>{t.total}</span>
-                      <span>{formatCurrency(total)}</span>
-                    </div>
-                  </div>
-
-                  {company.interac && (
-                    <div className="mt-3 text-[11px] text-slate-500">
-                      Interac: {company.interac}
-                    </div>
-                  )}
+                <div id="invoice-sheet" className="max-h-[52vh] overflow-y-auto bg-white text-sm xl:max-h-[calc(100vh-18rem)]">
+                  <InvoiceSheet
+                    lang={lang}
+                    currency={currency}
+                    company={company}
+                    client={client}
+                    number={invoiceMeta.number}
+                    date={invoiceMeta.date}
+                    dueDate={invoiceMeta.dueDate}
+                    notes={invoiceMeta.notes}
+                    priced={priced}
+                    logo={logo}
+                    showLogo={plan === "pro"}
+                    status={shownStatus}
+                    blank={previewBlank}
+                    blankTitle={t.emptyPreviewTitle}
+                    blankBody={t.emptyPreviewBody}
+                    onSample={loadSample}
+                    sampleLabel={t.welcomeSample}
+                  />
                 </div>
 
                 {/* Actions */}
@@ -1546,7 +1570,10 @@ export default function Home() {
                         step="0.001"
                         value={customTaxRate}
                         onChange={(e) =>
-                          setCustomTaxRate(parseFloat(e.target.value) || 0)
+                          setCustomTaxRate(() => {
+                            const n = parseFloat(e.target.value);
+                            return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+                          })
                         }
                         placeholder={lang === "fr" ? "Taux %" : "Custom %"}
                         className="w-full mt-2 px-3 py-2 border border-slate-200 rounded-lg text-sm"
@@ -1564,7 +1591,10 @@ export default function Home() {
                       max="100"
                       step="0.1"
                       value={discountPct}
-                      onChange={(e) => setDiscountPct(parseFloat(e.target.value) || 0)}
+                      onChange={(e) => {
+                        const n = parseFloat(e.target.value);
+                        setDiscountPct(Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0);
+                      }}
                       className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm"
                     />
                   </div>
@@ -1580,7 +1610,7 @@ export default function Home() {
                       type="button"
                       data-testid="save-invoice"
                       onClick={handleSave}
-                      className="w-full py-3 rounded-xl font-semibold border border-blue-200 text-blue-700 hover:bg-blue-50"
+                      className="w-full rounded-xl border border-pine/30 py-3 font-semibold text-pine hover:bg-pine-soft"
                     >
                       {t.saveDraft}
                     </button>
@@ -1589,13 +1619,19 @@ export default function Home() {
                     type="button"
                     data-testid="download-pdf"
                     onClick={handleGenerate}
-                    className={`w-full py-3 rounded-xl font-semibold shadow-sm transition ${
-                      isLimitReached
-                        ? "bg-amber-500 hover:bg-amber-600 text-white"
-                        : "bg-blue-600 hover:bg-blue-700 text-white"
+                    className={`w-full rounded-xl py-3 font-semibold text-white ${
+                      isLimitReached ? "bg-brass hover:opacity-90" : "bg-ink hover:bg-pine-dark"
                     }`}
                   >
                     {isLimitReached ? t.upgradeToContinue : t.downloadPdf}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    disabled={previewBlank}
+                    className="w-full rounded-xl border border-line py-2.5 text-sm font-medium text-ink hover:border-pine disabled:opacity-40"
+                  >
+                    {t.printInvoice}
                   </button>
 
                   {plan === "free" && (
@@ -1607,15 +1643,15 @@ export default function Home() {
               </div>
 
               {plan === "free" && (
-                <div className="bg-gradient-to-br from-indigo-600 to-blue-700 rounded-xl p-5 text-white shadow-lg">
-                  <h3 className="font-bold text-lg mb-1">{t.goPro}</h3>
-                  <p className="text-blue-100 text-sm mb-3">{t.goProDesc}</p>
-                  <div className="text-2xl font-bold mb-3">
-                    {t.proPrice}<span className="text-base font-normal text-blue-200">{t.perMonth}</span>
+                <div className="rounded-xl bg-ink p-5 text-white shadow-paper">
+                  <h3 className="font-serif text-lg">{t.goPro}</h3>
+                  <p className="mb-3 mt-1 text-sm text-white/75">{t.goProDesc}</p>
+                  <div className="mb-3 font-serif text-2xl">
+                    {t.proPrice}<span className="text-base font-sans font-normal text-white/70">{t.perMonth}</span>
                   </div>
                   <button
                     onClick={() => setView("pricing")}
-                    className="w-full bg-white text-indigo-700 py-2.5 rounded-lg font-semibold text-sm hover:bg-blue-50"
+                    className="w-full rounded-lg bg-white py-2.5 text-sm font-semibold text-ink hover:bg-paper"
                   >
                     {t.seePricing}
                   </button>
@@ -1628,14 +1664,29 @@ export default function Home() {
         )}
       </main>
 
+      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-paper/95 backdrop-blur md:hidden" aria-label={t.brand}>
+        <div className="grid grid-cols-3">
+          {(["app", "history", "pricing"] as View[]).map((v) => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => setView(v)}
+              className={`py-3 text-sm font-medium ${view === v ? "text-pine" : "text-ink-faint"}`}
+            >
+              {v === "app" ? t.create : v === "history" ? t.history : t.pricing}
+            </button>
+          ))}
+        </div>
+      </nav>
+
       {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white px-5 py-3 rounded-xl shadow-lg text-sm font-medium animate-fade-in">
+        <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-ink px-5 py-3 text-sm font-medium text-white shadow-lg animate-fade-in md:bottom-6">
           {toast}
         </div>
       )}
 
-      <footer className="border-t border-slate-200 mt-12 py-8 text-center text-sm text-slate-500">
-        <p className="font-medium text-slate-700 mb-1">{t.brand}</p>
+      <footer className="mt-12 border-t border-line py-8 text-center text-sm text-ink-soft">
+        <p className="mb-1 font-serif text-ink">{t.brand}</p>
         <p>{t.footerTagline}</p>
         <TradeQuoteLink className="mt-3" />
         <LegalFooterLinks lang={lang} className="mt-3" />
